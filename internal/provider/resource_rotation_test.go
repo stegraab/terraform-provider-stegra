@@ -624,7 +624,68 @@ func rotationStateForPlanTest(now time.Time) rotationResourceModel {
 	}
 }
 
-func modifyRotationPlanForTest(t *testing.T, now time.Time, _ rotationResourceModel, planModel, stateModel rotationResourceModel) frameworkresource.ModifyPlanResponse {
+func TestVerifiedRotationAcknowledgements(t *testing.T) {
+	now := time.Now().UTC()
+	state := rotationStateForPlanTest(now)
+	advanceRotation(&state, expirationValue(now.Add(60*24*time.Hour)))
+	state.NextRotationAt = expirationValue(now.Add(-time.Hour))
+	state.RolloutDeadline = state.NextRotationAt
+	config := state
+	config.AcknowledgedGeneration = types.Int64Null()
+
+	for _, tc := range []struct {
+		name, input                      string
+		explicit, wantError, wantPending bool
+	}{
+		{"verified overdue", `{"rotation-id":3,"other":5}`, false, false, false},
+		{"unverified", `{"other":3}`, false, false, true},
+		{"stale", `{"rotation-id":1}`, false, true, false},
+		{"future", `{"rotation-id":4}`, false, true, false},
+		{"manual", `{"rotation-id":3}`, true, true, false},
+		{"malformed", `{`, false, true, false},
+		{"empty", `{}`, false, true, false},
+		{"invalid generation", `{"rotation-id":0}`, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(rotationAcknowledgementsEnv, tc.input)
+			cfg := config
+			if tc.explicit {
+				cfg.AcknowledgedGeneration = types.Int64Value(1)
+			}
+			resp := modifyRotationPlanForTest(t, now, cfg, state, state)
+			if resp.Diagnostics.HasError() != tc.wantError {
+				t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+			}
+			if tc.wantError {
+				return
+			}
+			var got rotationResourceModel
+			if d := resp.Plan.Get(context.Background(), &got); d.HasError() {
+				t.Fatal(d)
+			}
+			if !got.Slots.Equal(state.Slots) || !got.NextRotationAt.Equal(state.NextRotationAt) || !got.Generation.Equal(state.Generation) {
+				t.Fatal("verification changed slots or schedule")
+			}
+			if got.RolloutPending.ValueBool() != tc.wantPending || got.RolloutDeadline.IsNull() == tc.wantPending || got.AcknowledgedGeneration.Equal(state.ActiveGeneration) == tc.wantPending {
+				t.Fatalf("unexpected acknowledgement: %+v", got)
+			}
+		})
+	}
+}
+
+func TestVerificationHoldsUnrelatedDueRotation(t *testing.T) {
+	t.Setenv(rotationAcknowledgementsEnv, `{"other":3}`)
+	now := time.Now().UTC()
+	state := rotationStateForPlanTest(now)
+	state.NextRotationAt = expirationValue(now.Add(-time.Hour))
+	resp := modifyRotationPlanForTest(t, now, state, state, state)
+	var got rotationResourceModel
+	if resp.Diagnostics.HasError() || resp.Plan.Get(context.Background(), &got).HasError() || !got.Slots.Equal(state.Slots) {
+		t.Fatalf("unexpected rotation during verification: %v", resp.Diagnostics)
+	}
+}
+
+func modifyRotationPlanForTest(t *testing.T, now time.Time, configModel, planModel, stateModel rotationResourceModel) frameworkresource.ModifyPlanResponse {
 	t.Helper()
 	ctx := context.Background()
 	resourceSchema := rotationSchema()
@@ -632,7 +693,12 @@ func modifyRotationPlanForTest(t *testing.T, now time.Time, _ rotationResourceMo
 	if diagnostics := plan.Set(ctx, &planModel); diagnostics.HasError() {
 		t.Fatalf("set plan: %v", diagnostics)
 	}
-	configSDK := tfsdk.Config{Raw: plan.Raw, Schema: &resourceSchema}
+	config := tfsdk.Plan{Schema: &resourceSchema}
+	configModel.Slots = types.MapNull(rotationSlotType)
+	if diagnostics := config.Set(ctx, &configModel); diagnostics.HasError() {
+		t.Fatalf("set config: %v", diagnostics)
+	}
+	configSDK := tfsdk.Config{Raw: config.Raw, Schema: &resourceSchema}
 	state := tfsdk.State{Schema: &resourceSchema}
 	if diagnostics := state.Set(ctx, &stateModel); diagnostics.HasError() {
 		t.Fatalf("set state: %v", diagnostics)

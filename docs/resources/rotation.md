@@ -46,6 +46,32 @@ unchanged; the new period applies when each slot is next rotated. For example,
 changing from one year to two days gradually replaces the slots on the shorter
 schedule, with acknowledgement required between rotations.
 
+## Acknowledging verified rollouts in CI
+
+For automated verification, leave `acknowledged_generation` unset. After
+checking that consumers have switched, supply the verified `id` and
+`active_generation` pairs as a JSON object for one Terraform run:
+
+```sh
+export STEGRA_ROTATION_ACKNOWLEDGEMENTS='{"27e37afe-1993-4a41-b776-4cd76cf62ef3":3}'
+terraform plan -out=verified.tfplan
+# Review the saved plan before applying it.
+terraform apply verified.tfplan
+unset STEGRA_ROTATION_ACKNOWLEDGEMENTS
+```
+
+Use the same environment for plan and apply. A matching ID must name the
+current active generation. A stale or future generation, an empty map, or a
+conflicting resource argument fails planning. Unmatched IDs are ignored.
+Applying persists the acknowledgement in state. Repeating it is safe.
+
+While this variable is set, scheduled slot advances are held for **all**
+rotations in the run, including overdue ones. Other Terraform changes,
+including resource replacements, are still possible. Check that the plan
+contains only expected acknowledgements before applying. Keep the variable
+scoped to a trusted verification job and omit it for normal rotation runs.
+The provider trusts the supplied evidence and cannot check consumer health.
+
 ## Ordinary resources
 
 Use `slots` directly with `for_each`, and use `each.value.generation` as a

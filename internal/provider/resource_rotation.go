@@ -2,8 +2,11 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/go-uuid"
@@ -25,6 +28,25 @@ var (
 
 type rotationResource struct {
 	now func() time.Time
+}
+
+const rotationAcknowledgementsEnv = "STEGRA_ROTATION_ACKNOWLEDGEMENTS"
+
+func rotationAcknowledgements() (map[string]int64, error) {
+	raw, set := os.LookupEnv(rotationAcknowledgementsEnv)
+	if !set {
+		return nil, nil
+	}
+	var verified map[string]int64
+	if err := json.Unmarshal([]byte(raw), &verified); err != nil || len(verified) == 0 {
+		return nil, fmt.Errorf("%s must be a non-empty JSON object mapping rotation IDs to positive integer generations", rotationAcknowledgementsEnv)
+	}
+	for id, generation := range verified {
+		if strings.TrimSpace(id) == "" || generation < 1 {
+			return nil, fmt.Errorf("%s requires non-empty rotation IDs and positive integer generations", rotationAcknowledgementsEnv)
+		}
+	}
+	return verified, nil
 }
 
 type rotationResourceModel struct {
@@ -272,6 +294,22 @@ func (r *rotationResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	if plan.AcknowledgedGeneration.IsNull() || plan.AcknowledgedGeneration.IsUnknown() {
 		plan.AcknowledgedGeneration = state.AcknowledgedGeneration
 	}
+	verified, err := rotationAcknowledgements()
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid rotation acknowledgements", err.Error())
+		return
+	}
+	if generation, ok := verified[state.ID.ValueString()]; ok {
+		if !config.AcknowledgedGeneration.IsNull() {
+			resp.Diagnostics.AddError("Conflicting rotation acknowledgements", "Omit acknowledged_generation for rotations acknowledged through "+rotationAcknowledgementsEnv+".")
+			return
+		}
+		if generation != state.ActiveGeneration.ValueInt64() {
+			resp.Diagnostics.AddError("Rotation generation mismatch", "Verify the current active_generation before acknowledging this rotation.")
+			return
+		}
+		plan.AcknowledgedGeneration = types.Int64Value(generation)
+	}
 	acknowledged := plan.AcknowledgedGeneration.ValueInt64()
 	if acknowledged < state.AcknowledgedGeneration.ValueInt64() {
 		resp.Diagnostics.AddError(
@@ -341,6 +379,11 @@ func (r *rotationResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 			"Credential rotation is overdue",
 			fmt.Sprintf("%d credential slot(s) have passed their requested expiration. This apply will still rotate at most one slot so credentials are never replaced back-to-back.", expiredSlots),
 		)
+	}
+	// A verification job must not rotate this or another due credential.
+	if verified != nil {
+		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+		return
 	}
 	if delay := now.Sub(next); delay >= policy.interval {
 		resp.Diagnostics.AddWarning(
