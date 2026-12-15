@@ -162,7 +162,7 @@ func oauthClientCredentials() (string, string, bool, error) {
 }
 
 func (p *stegraProvider) Resources(_ context.Context) []func() resource.Resource {
-	return []func() resource.Resource{NewMachineEnrollmentResource, NewRotationResource}
+	return []func() resource.Resource{NewMACAddressResource, NewMachineEnrollmentResource, NewRotationResource}
 }
 
 func (p *stegraProvider) DataSources(_ context.Context) []func() datasource.DataSource {
