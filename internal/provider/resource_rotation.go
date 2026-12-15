@@ -2,8 +2,11 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/go-uuid"
@@ -25,6 +28,41 @@ var (
 
 type rotationResource struct {
 	now func() time.Time
+}
+
+const rotationAcknowledgementsEnv = "STEGRA_ROTATION_ACKNOWLEDGEMENTS"
+const rotationEnabledEnv = "STEGRA_ROTATION_ENABLED"
+
+func scheduledRotationEnabled() (bool, error) {
+	raw, set := os.LookupEnv(rotationEnabledEnv)
+	if !set {
+		return false, nil
+	}
+	switch raw {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%s must be true or false when set", rotationEnabledEnv)
+	}
+}
+
+func rotationAcknowledgements() (map[string]int64, error) {
+	raw, set := os.LookupEnv(rotationAcknowledgementsEnv)
+	if !set {
+		return nil, nil
+	}
+	var verified map[string]int64
+	if err := json.Unmarshal([]byte(raw), &verified); err != nil || len(verified) == 0 {
+		return nil, fmt.Errorf("%s must be a non-empty JSON object mapping rotation IDs to positive integer generations", rotationAcknowledgementsEnv)
+	}
+	for id, generation := range verified {
+		if strings.TrimSpace(id) == "" || generation < 1 {
+			return nil, fmt.Errorf("%s requires non-empty rotation IDs and positive integer generations", rotationAcknowledgementsEnv)
+		}
+	}
+	return verified, nil
 }
 
 type rotationResourceModel struct {
@@ -208,6 +246,21 @@ func (r *rotationResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 		return
 	}
 
+	enabled, err := scheduledRotationEnabled()
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid rotation mode", err.Error())
+		return
+	}
+	verified, err := rotationAcknowledgements()
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid rotation acknowledgements", err.Error())
+		return
+	}
+	if enabled && verified != nil {
+		resp.Diagnostics.AddError("Conflicting rotation modes", "Unset "+rotationEnabledEnv+" when supplying "+rotationAcknowledgementsEnv+".")
+		return
+	}
+
 	var config, plan rotationResourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -272,6 +325,17 @@ func (r *rotationResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	if plan.AcknowledgedGeneration.IsNull() || plan.AcknowledgedGeneration.IsUnknown() {
 		plan.AcknowledgedGeneration = state.AcknowledgedGeneration
 	}
+	if generation, ok := verified[state.ID.ValueString()]; ok {
+		if !config.AcknowledgedGeneration.IsNull() {
+			resp.Diagnostics.AddError("Conflicting rotation acknowledgements", "Omit acknowledged_generation for rotations acknowledged through "+rotationAcknowledgementsEnv+".")
+			return
+		}
+		if generation != state.ActiveGeneration.ValueInt64() {
+			resp.Diagnostics.AddError("Rotation generation mismatch", "Verify the current active_generation before acknowledging this rotation.")
+			return
+		}
+		plan.AcknowledgedGeneration = types.Int64Value(generation)
+	}
 	acknowledged := plan.AcknowledgedGeneration.ValueInt64()
 	if acknowledged < state.AcknowledgedGeneration.ValueInt64() {
 		resp.Diagnostics.AddError(
@@ -298,7 +362,7 @@ func (r *rotationResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 			resp.Diagnostics.AddError("Invalid rotation state", fmt.Sprintf("rollout_deadline is invalid: %v", deadlineErr))
 			return
 		}
-		if !now.Before(deadline) {
+		if (enabled || verified != nil) && !now.Before(deadline) {
 			resp.Diagnostics.AddWarning(
 				"Credential rollout acknowledgement overdue",
 				fmt.Sprintf("Generation %d was not acknowledged before %s. Retry any failed consumer changes and set acknowledged_generation after consumers have switched; no further credential will rotate until then.", state.ActiveGeneration.ValueInt64(), deadline.Format(time.RFC3339)),
@@ -336,11 +400,17 @@ func (r *rotationResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 		resp.Diagnostics.AddError("Invalid rotation state", expiryErr.Error())
 		return
 	}
-	if expiredSlots > 0 {
+	if expiredSlots > 0 && enabled {
 		resp.Diagnostics.AddWarning(
 			"Credential rotation is overdue",
 			fmt.Sprintf("%d credential slot(s) have passed their requested expiration. This apply will still rotate at most one slot so credentials are never replaced back-to-back.", expiredSlots),
 		)
+	}
+	// Only a dedicated rotation plan may advance slots. Verification plans
+	// remain separate, even when another credential in the root is due.
+	if !enabled {
+		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+		return
 	}
 	if delay := now.Sub(next); delay >= policy.interval {
 		resp.Diagnostics.AddWarning(

@@ -25,7 +25,29 @@ Initial expirations are staggered to establish that cadence immediately. For a
 in 60 days. At day 30, slot `1` receives a new generation with a fresh 90-day
 expiration; at day 60, slot `0` does the same.
 
-When a rotation is overdue, one successful apply increments only the inactive
+## Enabling scheduled rotations
+
+Scheduled rotations are disabled by default. This is a behavior change for
+existing configurations. Set up an explicit rotation job before upgrading.
+Normal plans still create new resources and process policy changes without
+advancing due slots. Upgrading existing state requires no configuration edits
+and leaves existing credentials and their expiration timestamps unchanged.
+
+Set `STEGRA_ROTATION_ENABLED=true` for the dedicated rotation job:
+
+```sh
+export STEGRA_ROTATION_ENABLED=true
+terraform plan -out=rotation.tfplan
+# Review the saved plan before applying it.
+terraform apply rotation.tfplan
+unset STEGRA_ROTATION_ENABLED
+```
+
+Keep the variable scoped to this job. Unset or `false` disables scheduled
+advances. The opt-in controls planning, so unsetting the variable does not
+remove a rotation from an existing saved plan.
+
+When a rotation is due and enabled, one successful apply increments only the inactive
 slot and makes it preferred. It schedules the next rotation relative to that
 apply instead of catching up every missed interval, so a delayed pipeline never
 rotates all slots back-to-back in a single apply. Every slot credential must
@@ -34,7 +56,7 @@ remain accepted by the target system while consumers converge.
 After consumers have switched, set `acknowledged_generation` to the reported
 `active_generation`. Until acknowledged, `rollout_pending` remains true and the
 provider holds the next slot rotation. If acknowledgement is not recorded by
-`rollout_deadline`, planning emits a warning while allowing failed consumer
+`rollout_deadline`, rotation and verification plans emit a warning while allowing failed consumer
 updates to be retried. The previous credential is not rotated until the new
 generation is acknowledged.
 
@@ -45,6 +67,33 @@ credentials waiting beyond their previously calculated expiration. Changing
 unchanged; the new period applies when each slot is next rotated. For example,
 changing from one year to two days gradually replaces the slots on the shorter
 schedule, with acknowledgement required between rotations.
+
+## Acknowledging verified rollouts in CI
+
+For automated verification, leave `acknowledged_generation` unset. After
+checking that consumers have switched, supply the verified `id` and
+`active_generation` pairs as a JSON object for one Terraform run:
+
+```sh
+export STEGRA_ROTATION_ACKNOWLEDGEMENTS='{"27e37afe-1993-4a41-b776-4cd76cf62ef3":3}'
+terraform plan -out=verified.tfplan
+# Review the saved plan before applying it.
+terraform apply verified.tfplan
+unset STEGRA_ROTATION_ACKNOWLEDGEMENTS
+```
+
+Use the same environment for plan and apply. A matching ID must name the
+current active generation. A stale or future generation, an empty map, or a
+conflicting resource argument fails planning. Unmatched IDs are ignored.
+Applying persists the acknowledgement in state. Repeating it is safe.
+
+Keep `STEGRA_ROTATION_ENABLED` unset or `false` during verification. Enabling
+rotation and supplying acknowledgements together fails planning. Scheduled slot
+advances are held for **all** rotations in a verification run. Other Terraform changes,
+including resource replacements, are still possible. Check that the plan
+contains only expected acknowledgements before applying. Keep the variable
+scoped to a trusted verification job and omit it for normal rotation runs.
+The provider trusts the supplied evidence and cannot check consumer health.
 
 ## Ordinary resources
 
