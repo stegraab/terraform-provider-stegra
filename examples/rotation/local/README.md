@@ -25,7 +25,7 @@ Use a short period to observe alternation:
 ```sh
 TF_CLI_CONFIG_FILE=/tmp/stegra-provider.tfrc terraform apply -auto-approve -var rotation_period=4s
 sleep 2
-TF_CLI_CONFIG_FILE=/tmp/stegra-provider.tfrc terraform apply -auto-approve -var rotation_period=4s
+STEGRA_ROTATION_ENABLED=true TF_CLI_CONFIG_FILE=/tmp/stegra-provider.tfrc terraform apply -auto-approve -var rotation_period=4s
 ```
 
 Only one slot generation and one password fingerprint change during the second
