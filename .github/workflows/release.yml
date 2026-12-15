@@ -2,6 +2,14 @@ name: Manual Release
 
 on:
   workflow_dispatch:
+    inputs:
+      bump:
+        description: Version component to increment
+        type: choice
+        options:
+          - patch
+          - minor
+        default: patch
 
 permissions:
   contents: write
@@ -23,6 +31,8 @@ jobs:
       - name: Compute and create next tag
         id: next_tag
         shell: bash
+        env:
+          VERSION_BUMP: ${{ inputs.bump }}
         run: |
           set -euo pipefail
 
@@ -33,7 +43,11 @@ jobs:
             major="${BASH_REMATCH[1]}"
             minor="${BASH_REMATCH[2]}"
             patch="${BASH_REMATCH[3]}"
-            next_tag="v${major}.${minor}.$((patch + 1))"
+            case "$VERSION_BUMP" in
+              patch) next_tag="v${major}.${minor}.$((patch + 1))" ;;
+              minor) next_tag="v${major}.$((minor + 1)).0" ;;
+              *) echo "Unsupported version bump: $VERSION_BUMP"; exit 1 ;;
+            esac
           else
             echo "Latest tag '$latest_tag' is not in expected form vX.Y.Z"
             exit 1
