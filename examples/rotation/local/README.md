@@ -29,18 +29,8 @@ STEGRA_ROTATION_ENABLED=true TF_CLI_CONFIG_FILE=/tmp/stegra-provider.tfrc terraf
 ```
 
 Only one slot generation and one password fingerprint change during the second
-apply. Confirm that consumers have switched to the new active generation, then
-acknowledge that generation before the next scheduled rotation. For example, if
-the output reports active generation `3`:
-
-```sh
-TF_CLI_CONFIG_FILE=/tmp/stegra-provider.tfrc terraform apply -auto-approve \
-  -var rotation_period=4s \
-  -var acknowledged_generation=3
-```
-
-An unacknowledged rollout holds the following rotation and its deadline produces
-a warning. Run
-`terraform output rotation` and `terraform output password_fingerprints` to
-inspect the non-secret evidence. `active_password` is marked sensitive, but its
-password is still stored in Terraform state by design.
+apply. Once the next rotation is due and the overlap has elapsed, repeat the
+enabled apply to alternate slots again. No manual acknowledgement is needed.
+Use `terraform output rotation` and `terraform output password_fingerprints` to
+inspect the result without printing the password. `active_password` is marked
+sensitive, but its value is still stored in Terraform state by design.

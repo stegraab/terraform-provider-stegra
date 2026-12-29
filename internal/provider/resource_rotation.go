@@ -2,11 +2,9 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/hashicorp/go-uuid"
@@ -30,7 +28,6 @@ type rotationResource struct {
 	now func() time.Time
 }
 
-const rotationAcknowledgementsEnv = "STEGRA_ROTATION_ACKNOWLEDGEMENTS"
 const rotationEnabledEnv = "STEGRA_ROTATION_ENABLED"
 
 func scheduledRotationEnabled() (bool, error) {
@@ -46,23 +43,6 @@ func scheduledRotationEnabled() (bool, error) {
 	default:
 		return false, fmt.Errorf("%s must be true or false when set", rotationEnabledEnv)
 	}
-}
-
-func rotationAcknowledgements() (map[string]int64, error) {
-	raw, set := os.LookupEnv(rotationAcknowledgementsEnv)
-	if !set {
-		return nil, nil
-	}
-	var verified map[string]int64
-	if err := json.Unmarshal([]byte(raw), &verified); err != nil || len(verified) == 0 {
-		return nil, fmt.Errorf("%s must be a non-empty JSON object mapping rotation IDs to positive integer generations", rotationAcknowledgementsEnv)
-	}
-	for id, generation := range verified {
-		if strings.TrimSpace(id) == "" || generation < 1 {
-			return nil, fmt.Errorf("%s requires non-empty rotation IDs and positive integer generations", rotationAcknowledgementsEnv)
-		}
-	}
-	return verified, nil
 }
 
 type rotationResourceModel struct {
@@ -131,7 +111,7 @@ func rotationSchema() schema.Schema {
 			"rollout_timeout": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "Maximum rollout window. Defaults to the shorter of rotate_before and rotation_interval.",
+				Description: "Minimum overlap after a rotation before another slot can be replaced. Defaults to the shorter of rotate_before and rotation_interval.",
 			},
 			"rotation_interval": schema.StringAttribute{
 				Computed:    true,
@@ -179,17 +159,18 @@ func rotationSchema() schema.Schema {
 				Description: "Generation of active_slot. Suitable for a consumer's *_wo_version argument.",
 			},
 			"acknowledged_generation": schema.Int64Attribute{
-				Optional:    true,
-				Computed:    true,
-				Description: "Latest preferred generation confirmed as rolled out to consumers. The next rotation is blocked until this reaches active_generation.",
+				Optional:           true,
+				Computed:           true,
+				Description:        "Legacy acknowledgement value. It does not control rotation.",
+				DeprecationMessage: "Acknowledgements no longer control rotation. Remove this argument.",
 			},
 			"rollout_pending": schema.BoolAttribute{
 				Computed:    true,
-				Description: "True while active_generation has not been acknowledged.",
+				Description: "Legacy acknowledgement flag. Always false after the next apply.",
 			},
 			"rollout_deadline": schema.StringAttribute{
 				Computed:    true,
-				Description: "RFC3339 deadline for acknowledging the current preferred generation, or null when no rollout is pending.",
+				Description: "RFC3339 end of the minimum overlap after the last rotation, or null if not recorded.",
 			},
 			"next_rotation_at": schema.StringAttribute{
 				Computed:    true,
@@ -251,16 +232,6 @@ func (r *rotationResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 		resp.Diagnostics.AddError("Invalid rotation mode", err.Error())
 		return
 	}
-	verified, err := rotationAcknowledgements()
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid rotation acknowledgements", err.Error())
-		return
-	}
-	if enabled && verified != nil {
-		resp.Diagnostics.AddError("Conflicting rotation modes", "Unset "+rotationEnabledEnv+" when supplying "+rotationAcknowledgementsEnv+".")
-		return
-	}
-
 	var config, plan rotationResourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -277,11 +248,10 @@ func (r *rotationResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	now := r.clock().UTC()
 
 	if req.State.Raw.IsNull() {
-		if !config.AcknowledgedGeneration.IsNull() && !config.AcknowledgedGeneration.IsUnknown() && config.AcknowledgedGeneration.ValueInt64() != 1 {
-			resp.Diagnostics.AddError("Invalid initial acknowledgement", "acknowledged_generation must be omitted or set to 1 when creating a rotation.")
-			return
-		}
 		initializeRotation(&plan, policy.size, types.StringUnknown())
+		if !config.AcknowledgedGeneration.IsNull() {
+			plan.AcknowledgedGeneration = config.AcknowledgedGeneration
+		}
 		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 		return
 	}
@@ -292,11 +262,10 @@ func (r *rotationResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 		return
 	}
 	if plan.Size.ValueInt64() != state.Size.ValueInt64() {
-		if !config.AcknowledgedGeneration.IsNull() && !config.AcknowledgedGeneration.IsUnknown() && config.AcknowledgedGeneration.ValueInt64() != 1 {
-			resp.Diagnostics.AddError("Invalid replacement acknowledgement", "Reset acknowledged_generation to 1 when replacing the coordinator by changing size.")
-			return
-		}
 		initializeRotation(&plan, policy.size, types.StringUnknown())
+		if !config.AcknowledgedGeneration.IsNull() {
+			plan.AcknowledgedGeneration = config.AcknowledgedGeneration
+		}
 		plan.NextRotationAt = types.StringUnknown()
 		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 		return
@@ -311,65 +280,18 @@ func (r *rotationResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	// changes. Keep the established slot map and coordinator state known unless
 	// this plan actually performs a rotation. In particular, consumers must be
 	// able to use slots directly as a for_each map during policy-only updates.
-	plannedAcknowledgement := plan.AcknowledgedGeneration
 	plan.ID = state.ID
 	plan.Generation = state.Generation
 	plan.Slots = state.Slots
 	plan.ActiveSlot = state.ActiveSlot
 	plan.ActiveGeneration = state.ActiveGeneration
-	plan.AcknowledgedGeneration = plannedAcknowledgement
-	plan.RolloutPending = state.RolloutPending
+	plan.RolloutPending = types.BoolValue(false)
 	plan.RolloutDeadline = state.RolloutDeadline
 	plan.NextRotationAt = state.NextRotationAt
 
 	if plan.AcknowledgedGeneration.IsNull() || plan.AcknowledgedGeneration.IsUnknown() {
 		plan.AcknowledgedGeneration = state.AcknowledgedGeneration
 	}
-	if generation, ok := verified[state.ID.ValueString()]; ok {
-		if !config.AcknowledgedGeneration.IsNull() {
-			resp.Diagnostics.AddError("Conflicting rotation acknowledgements", "Omit acknowledged_generation for rotations acknowledged through "+rotationAcknowledgementsEnv+".")
-			return
-		}
-		if generation != state.ActiveGeneration.ValueInt64() {
-			resp.Diagnostics.AddError("Rotation generation mismatch", "Verify the current active_generation before acknowledging this rotation.")
-			return
-		}
-		plan.AcknowledgedGeneration = types.Int64Value(generation)
-	}
-	acknowledged := plan.AcknowledgedGeneration.ValueInt64()
-	if acknowledged < state.AcknowledgedGeneration.ValueInt64() {
-		resp.Diagnostics.AddError(
-			"Invalid rollout acknowledgement",
-			"acknowledged_generation cannot move backwards.",
-		)
-		return
-	}
-	if acknowledged > state.ActiveGeneration.ValueInt64() {
-		resp.Diagnostics.AddError(
-			"Invalid rollout acknowledgement",
-			fmt.Sprintf("acknowledged_generation cannot exceed the current active_generation (%d).", state.ActiveGeneration.ValueInt64()),
-		)
-		return
-	}
-
-	rolloutPending := acknowledged < state.ActiveGeneration.ValueInt64()
-	plan.RolloutPending = types.BoolValue(rolloutPending)
-	if !rolloutPending {
-		plan.RolloutDeadline = types.StringNull()
-	} else if !state.RolloutDeadline.IsNull() && !state.RolloutDeadline.IsUnknown() {
-		deadline, deadlineErr := time.Parse(time.RFC3339Nano, state.RolloutDeadline.ValueString())
-		if deadlineErr != nil {
-			resp.Diagnostics.AddError("Invalid rotation state", fmt.Sprintf("rollout_deadline is invalid: %v", deadlineErr))
-			return
-		}
-		if (enabled || verified != nil) && !now.Before(deadline) {
-			resp.Diagnostics.AddWarning(
-				"Credential rollout acknowledgement overdue",
-				fmt.Sprintf("Generation %d was not acknowledged before %s. Retry any failed consumer changes and set acknowledged_generation after consumers have switched; no further credential will rotate until then.", state.ActiveGeneration.ValueInt64(), deadline.Format(time.RFC3339)),
-			)
-		}
-	}
-
 	next, parseErr := time.Parse(time.RFC3339Nano, state.NextRotationAt.ValueString())
 	if parseErr != nil {
 		resp.Diagnostics.AddError("Invalid rotation state", fmt.Sprintf("next_rotation_at is invalid: %v", parseErr))
@@ -388,7 +310,12 @@ func (r *rotationResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 		}
 		next = minTime(next, earliestExpiry.Add(-policy.rotateBefore))
 	}
-	plan.NextRotationAt = types.StringValue(next.Format(time.RFC3339Nano))
+	next, parseErr = respectRotationOverlap(next, state.RolloutDeadline)
+	if parseErr != nil {
+		resp.Diagnostics.AddError("Invalid rotation state", fmt.Sprintf("rollout_deadline is invalid: %v", parseErr))
+		return
+	}
+	plan.NextRotationAt = expirationValue(next)
 	if policyChanged && now.Before(next) && next.Before(previousNext) {
 		// Resolve clock-dependent schedule changes at apply time: Terraform may
 		// request plan expansion with a fresh clock after the initial plan.
@@ -406,9 +333,9 @@ func (r *rotationResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 			fmt.Sprintf("%d credential slot(s) have passed their requested expiration. This apply will still rotate at most one slot so credentials are never replaced back-to-back.", expiredSlots),
 		)
 	}
-	// Only a dedicated rotation plan may advance slots. Verification plans
-	// remain separate, even when another credential in the root is due.
-	if !enabled {
+	// Only an opted-in plan may advance slots. Clear legacy pending state
+	// on its own apply before rotating again.
+	if !enabled || state.RolloutPending.ValueBool() {
 		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 		return
 	}
@@ -420,14 +347,6 @@ func (r *rotationResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	}
 
 	if !now.Before(next) {
-		if rolloutPending {
-			resp.Diagnostics.AddWarning(
-				"Credential rollout not acknowledged",
-				fmt.Sprintf("Generation %d is still pending acknowledgement. The next rotation is held until consumers have switched and acknowledged_generation is set.", state.ActiveGeneration.ValueInt64()),
-			)
-			resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
-			return
-		}
 		advanceRotation(&plan, types.StringUnknown())
 		// Never catch up multiple missed intervals in one apply. Starting from
 		// now prevents both credential slots from rotating back-to-back.
@@ -499,13 +418,17 @@ func (r *rotationResource) Update(ctx context.Context, req resource.UpdateReques
 				return
 			}
 			next = minTime(next, minTime(previous, expiry.Add(-policy.rotateBefore)))
+			next, parseErr = respectRotationOverlap(next, state.RolloutDeadline)
+			if parseErr != nil {
+				resp.Diagnostics.AddError("Invalid rotation state", fmt.Sprintf("rollout_deadline is invalid: %v", parseErr))
+				return
+			}
 		} else {
 			resolveUnknownExpirations(&plan, policy, now)
 			plan.RolloutDeadline = types.StringValue(now.Add(policy.rolloutTimeout).Format(time.RFC3339Nano))
 		}
 		plan.NextRotationAt = expirationValue(next)
 	}
-	plan.RolloutPending = types.BoolValue(plan.AcknowledgedGeneration.ValueInt64() < plan.ActiveGeneration.ValueInt64())
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -582,7 +505,6 @@ func advanceRotation(model *rotationResourceModel, expiresAt types.String) {
 	model.Slots = types.MapValueMust(rotationSlotType, elements)
 	model.ActiveSlot = types.StringValue(nextSlot)
 	model.ActiveGeneration = types.Int64Value(nextGeneration)
-	model.RolloutPending = types.BoolValue(true)
 	model.RolloutDeadline = types.StringUnknown()
 }
 
@@ -688,6 +610,17 @@ func countExpiredSlots(model rotationResourceModel, now time.Time) (int, error) 
 		}
 	}
 	return expired, nil
+}
+
+func respectRotationOverlap(next time.Time, deadline types.String) (time.Time, error) {
+	if deadline.IsNull() || deadline.IsUnknown() {
+		return next, nil
+	}
+	until, err := time.Parse(time.RFC3339Nano, deadline.ValueString())
+	if until.After(next) {
+		return until, err
+	}
+	return next, err
 }
 
 func minTime(left, right time.Time) time.Time {

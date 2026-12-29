@@ -15,10 +15,6 @@ provider "stegra" {}
 
 resource "stegra_rotation" "gitlab" {
   rotation_period = "2160h" # 90 days
-
-  # After consumers have switched to a newly reported active_generation,
-  # record that generation here before the following rotation is due:
-  # acknowledged_generation = 3
 }
 
 # GitLab's native rotate API immediately revokes the previous token. Two

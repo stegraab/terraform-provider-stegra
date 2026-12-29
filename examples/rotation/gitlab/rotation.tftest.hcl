@@ -26,7 +26,7 @@ run "create_staggered_tokens" {
 
   assert {
     condition     = !stegra_rotation.gitlab.rollout_pending
-    error_message = "the initial generation must be acknowledged automatically"
+    error_message = "the initial generation must not have a pending rollout"
   }
 }
 

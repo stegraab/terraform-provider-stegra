@@ -53,47 +53,24 @@ apply instead of catching up every missed interval, so a delayed pipeline never
 rotates all slots back-to-back in a single apply. Every slot credential must
 remain accepted by the target system while consumers converge.
 
-After consumers have switched, set `acknowledged_generation` to the reported
-`active_generation`. Until acknowledged, `rollout_pending` remains true and the
-provider holds the next slot rotation. If acknowledgement is not recorded by
-`rollout_deadline`, rotation and verification plans emit a warning while allowing failed consumer
-updates to be retried. The previous credential is not rotated until the new
-generation is acknowledged.
+After each rotation, the previous credential's slot is protected until the
+minimum overlap (`rollout_timeout`) has elapsed. The next rotation still has to
+be due. No acknowledgement or consumer API access is required. The window
+starts when the coordinator records the new generation, so choose a window
+that covers publication, secret synchronization, and workload reloads. The
+provider cannot confirm consumer adoption or extend an existing credential's
+expiration; a failed delivery can outlast the window.
 
-Changing policy never postpones an already scheduled rotation. A shorter safe
-deadline may move rotation earlier, but extending the TTL cannot leave existing
-credentials waiting beyond their previously calculated expiration. Changing
-`rotation_period` leaves existing slot generations and expiration timestamps
-unchanged; the new period applies when each slot is next rotated. For example,
-changing from one year to two days gradually replaces the slots on the shorter
-schedule, with acknowledgement required between rotations.
+Changing `rotation_period` leaves existing slot generations and expiration
+timestamps unchanged. A shorter schedule can bring the next rotation forward,
+but cannot shorten an overlap that was already recorded. The new duration
+applies as each slot is replaced.
 
-## Acknowledging verified rollouts in CI
-
-For automated verification, leave `acknowledged_generation` unset. After
-checking that consumers have switched, supply the verified `id` and
-`active_generation` pairs as a JSON object for one Terraform run:
-
-```sh
-export STEGRA_ROTATION_ACKNOWLEDGEMENTS='{"27e37afe-1993-4a41-b776-4cd76cf62ef3":3}'
-terraform plan -out=verified.tfplan
-# Review the saved plan before applying it.
-terraform apply verified.tfplan
-unset STEGRA_ROTATION_ACKNOWLEDGEMENTS
-```
-
-Use the same environment for plan and apply. A matching ID must name the
-current active generation. A stale or future generation, an empty map, or a
-conflicting resource argument fails planning. Unmatched IDs are ignored.
-Applying persists the acknowledgement in state. Repeating it is safe.
-
-Keep `STEGRA_ROTATION_ENABLED` unset or `false` during verification. Enabling
-rotation and supplying acknowledgements together fails planning. Scheduled slot
-advances are held for **all** rotations in a verification run. Other Terraform changes,
-including resource replacements, are still possible. Check that the plan
-contains only expected acknowledgements before applying. Keep the variable
-scoped to a trusted verification job and omit it for normal rotation runs.
-The provider trusts the supplied evidence and cannot check consumer health.
+On upgrade, an existing pending acknowledgement is cleared by an in-place
+apply without rotating a slot, even if scheduled rotation is enabled. The
+existing overlap deadline is preserved. Remove legacy `acknowledged_generation`
+configuration and stop setting `STEGRA_ROTATION_ACKNOWLEDGEMENTS`; neither
+controls scheduling anymore.
 
 ## Ordinary resources
 
@@ -120,10 +97,10 @@ consumers need to converge safely across retries. See
 - `size` — number of independently valid credential slots; defaults to `2` and
   requires replacement when changed.
 - `rotate_before` — optional safety window; inferred when omitted.
-- `rollout_timeout` — optional operational rollout budget; inferred when
-  omitted.
-- `acknowledged_generation` — latest preferred generation confirmed as deployed
-  to consumers. It is initialized to `1` and must advance after each rotation.
+- `rollout_timeout` — optional minimum overlap; defaults to the shorter of
+  `rotate_before` and `rotation_interval`.
+- `acknowledged_generation` — deprecated compatibility argument; does not control
+  scheduling.
 
 ## Read-only attributes
 
@@ -135,12 +112,12 @@ consumers need to converge safely across retries. See
   requested `lifetime_seconds` rounded up to a whole second. Generations from
   older provider versions gain a lifetime value when their slot next rotates.
 - `active_slot`, `active_generation` — currently preferred credential.
-- `rollout_pending`, `rollout_deadline` — acknowledgement status and deadline
-  for the preferred generation.
+- `rollout_deadline` — end of the last recorded minimum overlap, if any.
+- `rollout_pending` — legacy flag, cleared on apply.
 - `rotation_interval` — derived time between slot changes.
 - `next_rotation_at` — RFC3339 timestamp set once during a successful apply.
 
-The resource coordinates generations and rollout acknowledgement only. It does
+The resource coordinates generations and overlap timing only. It does
 not create, persist, verify, or revoke secrets, does not verify the actual
 expiration returned by a downstream API, and does not run Terraform on a
 schedule. `expires_at` is the expiration the downstream resource

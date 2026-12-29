@@ -11,11 +11,9 @@ The examples all use the same `stegra_rotation` generation contract:
   `secret_string_wo` argument, with the numeric Stegra generation used as
   `secret_string_wo_version`.
 
-After distributing a newly active credential, set
-`acknowledged_generation` to that slot's generation. The next rotation is
-blocked until this acknowledgement is present. Changing `size` deliberately
-replaces the coordinator and its generations; no implicit slot migration is
-attempted.
+Scheduled rotations require `STEGRA_ROTATION_ENABLED=true`. The next rotation
+waits for the configured overlap and schedule without a manual acknowledgement.
+Changing `size` replaces the coordinator; no implicit slot migration is attempted.
 
 Build and select the development provider as described in `local/README.md`.
 Then validate any example with:
