@@ -426,144 +426,46 @@ func TestRolloutTimeoutChangeDoesNotRescheduleRotation(t *testing.T) {
 	}
 }
 
-func TestUnacknowledgedRolloutBlocksNextRotation(t *testing.T) {
+func TestRotationWaitsForOverlapWithoutAcknowledgement(t *testing.T) {
 	t.Setenv(rotationEnabledEnv, "true")
-	now := time.Date(2026, time.September, 28, 12, 0, 0, 0, time.UTC)
-	state := rotationStateForPlanTest(now)
-	state.Generation = types.Int64Value(3)
-	state.ActiveSlot = types.StringValue("1")
-	state.ActiveGeneration = types.Int64Value(3)
-	state.AcknowledgedGeneration = types.Int64Value(1)
-	state.RolloutPending = types.BoolValue(true)
-	state.RolloutDeadline = expirationValue(now.Add(24 * time.Hour))
-	state.NextRotationAt = expirationValue(now.Add(-time.Minute))
-	state.Slots = types.MapValueMust(rotationSlotType, map[string]attr.Value{
-		"0": rotationSlotValue(1, expirationValue(now.Add(30*24*time.Hour))),
-		"1": rotationSlotValue(3, expirationValue(now.Add(90*24*time.Hour))),
-	})
-	config := rotationResourceModel{
-		RotationPeriod:         types.StringValue("2160h"),
-		RotateBefore:           types.StringNull(),
-		RolloutTimeout:         types.StringNull(),
-		Size:                   types.Int64Value(2),
-		AcknowledgedGeneration: types.Int64Null(),
-	}
-
-	response := modifyRotationPlanForTest(t, now, config, state, state)
-	if response.Diagnostics.HasError() || response.Diagnostics.WarningsCount() == 0 {
-		t.Fatalf("expected a warning without blocking consumer recovery: %v", response.Diagnostics)
-	}
-	var result rotationResourceModel
-	if diagnostics := response.Plan.Get(context.Background(), &result); diagnostics.HasError() {
-		t.Fatalf("get plan: %v", diagnostics)
-	}
-	if result.Generation.ValueInt64() != state.Generation.ValueInt64() {
-		t.Fatal("unacknowledged rollout must hold the next rotation")
-	}
-}
-
-func TestRolloutTimeoutBlocksBeforeNextRotation(t *testing.T) {
-	t.Setenv(rotationEnabledEnv, "true")
-	now := time.Date(2026, time.September, 28, 12, 0, 0, 0, time.UTC)
-	state := rotationStateForPlanTest(now)
-	state.Generation = types.Int64Value(3)
-	state.ActiveSlot = types.StringValue("1")
-	state.ActiveGeneration = types.Int64Value(3)
-	state.AcknowledgedGeneration = types.Int64Value(1)
-	state.RolloutPending = types.BoolValue(true)
-	state.RolloutDeadline = expirationValue(now.Add(-time.Minute))
-	state.NextRotationAt = expirationValue(now.Add(24 * time.Hour))
-	state.Slots = types.MapValueMust(rotationSlotType, map[string]attr.Value{
-		"0": rotationSlotValue(1, expirationValue(now.Add(30*24*time.Hour))),
-		"1": rotationSlotValue(3, expirationValue(now.Add(90*24*time.Hour))),
-	})
-	config := rotationResourceModel{
-		RotationPeriod:         types.StringValue("2160h"),
-		RotateBefore:           types.StringNull(),
-		RolloutTimeout:         types.StringNull(),
-		Size:                   types.Int64Value(2),
-		AcknowledgedGeneration: types.Int64Null(),
-	}
-
-	response := modifyRotationPlanForTest(t, now, config, state, state)
-	if response.Diagnostics.HasError() || response.Diagnostics.WarningsCount() == 0 {
-		t.Fatalf("expected an overdue warning without blocking consumer recovery: %v", response.Diagnostics)
-	}
-}
-
-func TestLateAcknowledgementRecoversOverdueRollout(t *testing.T) {
-	t.Parallel()
-	now := time.Date(2026, time.September, 28, 12, 0, 0, 0, time.UTC)
-	state := rotationStateForPlanTest(now)
-	state.Generation = types.Int64Value(3)
-	state.ActiveSlot = types.StringValue("1")
-	state.ActiveGeneration = types.Int64Value(3)
-	state.AcknowledgedGeneration = types.Int64Value(1)
-	state.RolloutPending = types.BoolValue(true)
-	state.RolloutDeadline = expirationValue(now.Add(-time.Minute))
-	state.NextRotationAt = expirationValue(now.Add(24 * time.Hour))
-	state.Slots = types.MapValueMust(rotationSlotType, map[string]attr.Value{
-		"0": rotationSlotValue(1, expirationValue(now.Add(30*24*time.Hour))),
-		"1": rotationSlotValue(3, expirationValue(now.Add(90*24*time.Hour))),
-	})
-	config := rotationResourceModel{
-		RotationPeriod:         types.StringValue("2160h"),
-		RotateBefore:           types.StringNull(),
-		RolloutTimeout:         types.StringNull(),
-		Size:                   types.Int64Value(2),
-		AcknowledgedGeneration: types.Int64Value(3),
-	}
-	plan := state
-	plan.AcknowledgedGeneration = types.Int64Value(3)
-
-	response := modifyRotationPlanForTest(t, now, config, plan, state)
-	if response.Diagnostics.HasError() {
-		t.Fatalf("late acknowledgement should recover rollout: %v", response.Diagnostics)
-	}
-	var result rotationResourceModel
-	if diagnostics := response.Plan.Get(context.Background(), &result); diagnostics.HasError() {
-		t.Fatalf("get plan: %v", diagnostics)
-	}
-	if result.RolloutPending.ValueBool() || !result.RolloutDeadline.IsNull() {
-		t.Fatalf("acknowledgement did not clear rollout state: %#v", result)
-	}
-}
-
-func TestAcknowledgementAllowsNextRotation(t *testing.T) {
-	t.Setenv(rotationEnabledEnv, "true")
-	now := time.Date(2026, time.September, 28, 12, 0, 0, 0, time.UTC)
-	state := rotationStateForPlanTest(now)
-	state.Generation = types.Int64Value(3)
-	state.ActiveSlot = types.StringValue("1")
-	state.ActiveGeneration = types.Int64Value(3)
-	state.AcknowledgedGeneration = types.Int64Value(1)
-	state.RolloutPending = types.BoolValue(true)
-	state.RolloutDeadline = expirationValue(now.Add(24 * time.Hour))
-	state.NextRotationAt = expirationValue(now.Add(-time.Minute))
-	state.Slots = types.MapValueMust(rotationSlotType, map[string]attr.Value{
-		"0": rotationSlotValue(1, expirationValue(now.Add(30*24*time.Hour))),
-		"1": rotationSlotValue(3, expirationValue(now.Add(90*24*time.Hour))),
-	})
-	config := rotationResourceModel{
-		RotationPeriod:         types.StringValue("2160h"),
-		RotateBefore:           types.StringNull(),
-		RolloutTimeout:         types.StringNull(),
-		Size:                   types.Int64Value(2),
-		AcknowledgedGeneration: types.Int64Value(3),
-	}
-	plan := state
-	plan.AcknowledgedGeneration = types.Int64Value(3)
-
-	response := modifyRotationPlanForTest(t, now, config, plan, state)
-	if response.Diagnostics.HasError() {
-		t.Fatalf("modify plan: %v", response.Diagnostics)
-	}
-	var result rotationResourceModel
-	if diagnostics := response.Plan.Get(context.Background(), &result); diagnostics.HasError() {
-		t.Fatalf("get plan: %v", diagnostics)
-	}
-	if result.Generation.ValueInt64() != 4 || result.ActiveSlot.ValueString() != "0" || !result.RolloutPending.ValueBool() {
-		t.Fatalf("acknowledged rotation produced unexpected state: %#v", result)
+	now := time.Date(2026, 9, 28, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name           string
+		wait           time.Duration
+		legacy, rotate bool
+	}{
+		{"overlap still open", time.Hour, false, false},
+		{"overlap elapsed", 0, false, true},
+		{"legacy pending migration", -time.Hour, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := rotationStateForPlanTest(now)
+			state.NextRotationAt = expirationValue(now.Add(-time.Hour))
+			state.RolloutDeadline = expirationValue(now.Add(tc.wait))
+			state.RolloutPending = types.BoolValue(tc.legacy)
+			config := state
+			config.AcknowledgedGeneration = types.Int64Null()
+			resp := modifyRotationPlanForTest(t, now, config, state, state)
+			var got rotationResourceModel
+			if resp.Diagnostics.HasError() || resp.Plan.Get(context.Background(), &got).HasError() {
+				t.Fatalf("plan: %v", resp.Diagnostics)
+			}
+			if got.RolloutPending.ValueBool() || !got.AcknowledgedGeneration.Equal(state.AcknowledgedGeneration) {
+				t.Fatal("rotation must not require or fabricate an acknowledgement")
+			}
+			if tc.rotate {
+				if got.Generation.ValueInt64() != state.Generation.ValueInt64()+1 || !got.Slots.Elements()[state.ActiveSlot.ValueString()].Equal(state.Slots.Elements()[state.ActiveSlot.ValueString()]) {
+					t.Fatal("only the standby slot should advance")
+				}
+			} else if !got.Slots.Equal(state.Slots) || !got.ActiveGeneration.Equal(state.ActiveGeneration) || !got.RolloutDeadline.Equal(state.RolloutDeadline) {
+				t.Fatal("a held rotation must preserve credentials and the overlap deadline")
+			}
+			if tc.legacy {
+				if next := modifyRotationPlanForTest(t, now, config, got, got); next.Diagnostics.HasError() || next.Plan.Get(context.Background(), &got).HasError() || got.Generation.ValueInt64() != state.Generation.ValueInt64()+1 {
+					t.Fatal("a migrated rollout should rotate on the next eligible run without acknowledgement")
+				}
+			}
+		})
 	}
 }
 
@@ -625,81 +527,18 @@ func rotationStateForPlanTest(now time.Time) rotationResourceModel {
 	}
 }
 
-func TestVerifiedRotationAcknowledgements(t *testing.T) {
-	now := time.Now().UTC()
-	state := rotationStateForPlanTest(now)
-	advanceRotation(&state, expirationValue(now.Add(60*24*time.Hour)))
-	state.NextRotationAt = expirationValue(now.Add(-time.Hour))
-	state.RolloutDeadline = state.NextRotationAt
-	config := state
-	config.AcknowledgedGeneration = types.Int64Null()
-
-	for _, tc := range []struct {
-		name, input                      string
-		explicit, wantError, wantPending bool
-	}{
-		{"verified overdue", `{"rotation-id":3,"other":5}`, false, false, false},
-		{"unverified", `{"other":3}`, false, false, true},
-		{"stale", `{"rotation-id":1}`, false, true, false},
-		{"future", `{"rotation-id":4}`, false, true, false},
-		{"manual", `{"rotation-id":3}`, true, true, false},
-		{"malformed", `{`, false, true, false},
-		{"empty", `{}`, false, true, false},
-		{"invalid generation", `{"rotation-id":0}`, false, true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(rotationAcknowledgementsEnv, tc.input)
-			cfg := config
-			if tc.explicit {
-				cfg.AcknowledgedGeneration = types.Int64Value(1)
-			}
-			resp := modifyRotationPlanForTest(t, now, cfg, state, state)
-			if resp.Diagnostics.HasError() != tc.wantError {
-				t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
-			}
-			if tc.wantError {
-				return
-			}
-			var got rotationResourceModel
-			if d := resp.Plan.Get(context.Background(), &got); d.HasError() {
-				t.Fatal(d)
-			}
-			if !got.Slots.Equal(state.Slots) || !got.NextRotationAt.Equal(state.NextRotationAt) || !got.Generation.Equal(state.Generation) {
-				t.Fatal("verification changed slots or schedule")
-			}
-			if got.RolloutPending.ValueBool() != tc.wantPending || got.RolloutDeadline.IsNull() == tc.wantPending || got.AcknowledgedGeneration.Equal(state.ActiveGeneration) == tc.wantPending {
-				t.Fatalf("unexpected acknowledgement: %+v", got)
-			}
-		})
-	}
-}
-
-func TestVerificationHoldsUnrelatedDueRotation(t *testing.T) {
-	t.Setenv(rotationEnabledEnv, "false")
-	t.Setenv(rotationAcknowledgementsEnv, `{"other":3}`)
-	now := time.Now().UTC()
-	state := rotationStateForPlanTest(now)
-	state.NextRotationAt = expirationValue(now.Add(-time.Hour))
-	resp := modifyRotationPlanForTest(t, now, state, state, state)
-	var got rotationResourceModel
-	if resp.Diagnostics.HasError() || resp.Plan.Get(context.Background(), &got).HasError() || !got.Slots.Equal(state.Slots) {
-		t.Fatalf("unexpected rotation during verification: %v", resp.Diagnostics)
-	}
-}
-
 func TestScheduledRotationModes(t *testing.T) {
 	now := time.Now().UTC()
 	state := rotationStateForPlanTest(now)
 	state.NextRotationAt = expirationValue(now.Add(-time.Hour))
 	for _, tc := range []struct {
-		name, enabled, acknowledgements string
-		wantError, wantRotation         bool
+		name, enabled           string
+		wantError, wantRotation bool
 	}{
-		{"default", "", "", false, false},
-		{"disabled", "false", "", false, false},
-		{"enabled", "true", "", false, true},
-		{"invalid", "yes", "", true, false},
-		{"conflicting", "true", `{"rotation-id":1}`, true, false},
+		{"default", "", false, false},
+		{"disabled", "false", false, false},
+		{"enabled", "true", false, true},
+		{"invalid", "yes", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(rotationEnabledEnv, tc.enabled)
@@ -707,9 +546,6 @@ func TestScheduledRotationModes(t *testing.T) {
 				if err := os.Unsetenv(rotationEnabledEnv); err != nil {
 					t.Fatal(err)
 				}
-			}
-			if tc.acknowledgements != "" {
-				t.Setenv(rotationAcknowledgementsEnv, tc.acknowledgements)
 			}
 			resp := modifyRotationPlanForTest(t, now, state, state, state)
 			if resp.Diagnostics.HasError() != tc.wantError {

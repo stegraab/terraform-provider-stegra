@@ -8,7 +8,7 @@ run "create" {
 
   assert {
     condition     = !stegra_rotation.example.rollout_pending
-    error_message = "the initial active generation must be acknowledged automatically"
+    error_message = "the initial generation must not have a pending rollout"
   }
 }
 

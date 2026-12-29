@@ -24,19 +24,11 @@ variable "rotation_size" {
   default     = 2
 }
 
-variable "acknowledged_generation" {
-  description = "Preferred generation confirmed as deployed to consumers."
-  type        = number
-  default     = null
-  nullable    = true
-}
-
 provider "stegra" {}
 
 resource "stegra_rotation" "example" {
-  rotation_period         = var.rotation_period
-  size                    = var.rotation_size
-  acknowledged_generation = var.acknowledged_generation
+  rotation_period = var.rotation_period
+  size            = var.rotation_size
 }
 
 # This is the compatibility path for ordinary Terraform resources. The
@@ -54,18 +46,16 @@ resource "random_password" "slot" {
 
 output "rotation" {
   value = {
-    id                      = stegra_rotation.example.id
-    size                    = stegra_rotation.example.size
-    slots                   = stegra_rotation.example.slots
-    active_slot             = stegra_rotation.example.active_slot
-    active_generation       = stegra_rotation.example.active_generation
-    acknowledged_generation = stegra_rotation.example.acknowledged_generation
-    rollout_pending         = stegra_rotation.example.rollout_pending
-    rollout_deadline        = stegra_rotation.example.rollout_deadline
-    rotate_before           = stegra_rotation.example.rotate_before
-    rollout_timeout         = stegra_rotation.example.rollout_timeout
-    rotation_interval       = stegra_rotation.example.rotation_interval
-    next_rotation_at        = stegra_rotation.example.next_rotation_at
+    id                = stegra_rotation.example.id
+    size              = stegra_rotation.example.size
+    slots             = stegra_rotation.example.slots
+    active_slot       = stegra_rotation.example.active_slot
+    active_generation = stegra_rotation.example.active_generation
+    rollout_deadline  = stegra_rotation.example.rollout_deadline
+    rotate_before     = stegra_rotation.example.rotate_before
+    rollout_timeout   = stegra_rotation.example.rollout_timeout
+    rotation_interval = stegra_rotation.example.rotation_interval
+    next_rotation_at  = stegra_rotation.example.next_rotation_at
   }
 }
 
